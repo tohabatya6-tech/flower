@@ -1,0 +1,363 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover">
+<title>для тебя</title>
+<style>
+  html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#000}
+  canvas{position:fixed;left:0;top:0;width:100%;height:100%;display:block;touch-action:none}
+  #err{position:fixed;left:12px;right:12px;top:12px;color:#ff8ab5;font:14px monospace;white-space:pre-wrap;z-index:9;display:none}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="err"></div>
+<script>
+window.onerror = function (msg, src, line) {
+  var e = document.getElementById('err');
+  e.style.display = 'block';
+  e.textContent = 'Ошибка: ' + msg + ' (строка ' + line + ')';
+};
+
+(function () {
+'use strict';
+
+var canvas = document.getElementById('c');
+var ctx = canvas.getContext('2d');
+var glow = document.createElement('canvas');
+var gctx = glow.getContext('2d');
+
+var TEXT = 'для•тебя•';
+var SHADES = 48;
+var PITCH = 1.10;          // наклон взгляда сверху (рад)
+var BLOOM_TIME = 3.8;      // секунды до полного раскрытия
+var SPIN = 0.28;           // рад/с
+
+/* ---------- Лепестки: от центра к краю ---------- */
+//        кол-во  длина  ширина  наклон  отгиб  высота  чашевидность
+var LAYERS = [
+  { k: 3, len: 0.42, wid: 0.20, tilt: -0.22, curl: 0.12, y: 0.24, cup: 1.00, r0: 0.05 },
+  { k: 3, len: 0.54, wid: 0.27, tilt:  0.00, curl: 0.30, y: 0.18, cup: 0.95, r0: 0.08 },
+  { k: 4, len: 0.67, wid: 0.30, tilt:  0.30, curl: 0.45, y: 0.11, cup: 0.85, r0: 0.11 },
+  { k: 4, len: 0.84, wid: 0.40, tilt:  0.62, curl: 0.55, y: 0.04, cup: 0.75, r0: 0.13 },
+  { k: 5, len: 1.02, wid: 0.45, tilt:  0.98, curl: 0.55, y: -0.05, cup: 0.66, r0: 0.14 },
+  { k: 5, len: 1.22, wid: 0.53, tilt:  1.30, curl: 0.38, y: -0.15, cup: 0.60, r0: 0.15 }
+];
+
+var NU = 14, NV = 12;
+var petals = [];
+(function () {
+  var turn = 0;
+  for (var l = 0; l < LAYERS.length; l++) {
+    for (var i = 0; i < LAYERS[l].k; i++) {
+      petals.push({
+        layer: l,
+        phi: Math.PI * 2 * i / LAYERS[l].k + turn,
+        jit: Math.sin(petals.length * 12.9898) * 0.5,
+        verts: new Float32Array((NU + 1) * (NV + 1) * 4) // sx, sy, depth, яркость
+      });
+    }
+    turn += l % 2 ? 0.95 : 0.68; // золотой угол
+  }
+})();
+
+/* ---------- Размеры, сетка, атлас символов ---------- */
+var W, H, dpr, cw, ch, cols, rows, scale, cx, cy;
+var zbuf, idbuf, vbuf, atlas;
+
+function lerp(a, b, t) { return a + (b - a) * t; }
+function clamp(x, a, b) { return x < a ? a : x > b ? b : x; }
+function smooth(x) { x = clamp(x, 0, 1); return x * x * (3 - 2 * x); }
+
+var STOPS = [
+  [0.00, [30, 0, 12]],
+  [0.24, [92, 10, 42]],    // #5c0a2a
+  [0.50, [162, 16, 76]],
+  [0.74, [255, 61, 139]],  // #ff3d8b
+  [1.00, [255, 179, 209]]  // #ffb3d1
+];
+function color(t) {
+  for (var i = 1; i < STOPS.length; i++) {
+    if (t <= STOPS[i][0]) {
+      var a = STOPS[i - 1], b = STOPS[i], k = (t - a[0]) / (b[0] - a[0]);
+      return [0, 1, 2].map(function (j) { return Math.round(lerp(a[1][j], b[1][j], k)); });
+    }
+  }
+  return STOPS[STOPS.length - 1][1];
+}
+
+function buildAtlas() {
+  atlas = document.createElement('canvas');
+  atlas.width = cw * TEXT.length;
+  atlas.height = ch * SHADES;
+  var a = atlas.getContext('2d');
+  a.textAlign = 'center';
+  a.textBaseline = 'middle';
+  a.font = 'bold ' + Math.round(cw / 0.6) + 'px Menlo, Consolas, "Roboto Mono", "Courier New", monospace';
+  for (var s = 0; s < SHADES; s++) {
+    var t = s / (SHADES - 1);
+    var back = color(t * 0.82).join(','), front = color(Math.min(1, t * 1.05 + 0.15)).join(',');
+    for (var i = 0; i < TEXT.length; i++) {
+      a.fillStyle = 'rgba(' + back + ',0.8)';  // тон лепестка под буквой: без дыр
+      a.fillRect(i * cw, s * ch, cw, ch);
+      a.fillStyle = 'rgb(' + front + ')';
+      a.fillText(TEXT[i], i * cw + cw / 2, s * ch + ch / 2, cw);
+    }
+  }
+}
+
+function resize() {
+  dpr = Math.min(window.devicePixelRatio || 1, 2);
+  var vw = window.innerWidth || 360, vh = window.innerHeight || 640;
+  W = canvas.width = Math.round(vw * dpr);
+  H = canvas.height = Math.round(vh * dpr);
+  var side = Math.min(W, H);
+  cw = Math.max(Math.round(side / 112), Math.round(3.2 * dpr));
+  ch = Math.round(cw * 1.5);
+  cols = Math.ceil(W / cw);
+  rows = Math.ceil(H / ch);
+  zbuf = new Float32Array(cols * rows);
+  idbuf = new Int16Array(cols * rows);
+  vbuf = new Float32Array(cols * rows);
+  scale = side * 0.37;
+  cx = W / 2;
+  cy = H * 0.47;
+  glow.width = Math.max(1, Math.round(W / 10));
+  glow.height = Math.max(1, Math.round(H / 10));
+  buildAtlas();
+}
+
+/* ---------- Геометрия одного лепестка ---------- */
+var profR = new Float32Array(NU + 1), profY = new Float32Array(NU + 1);
+var pts = new Float32Array((NU + 1) * (NV + 1) * 3);
+var view = { cos: 1, sin: 0, size: 1 };
+var cp = Math.cos(PITCH), sp = Math.sin(PITCH);
+
+function buildPetal(p, t) {
+  var L = LAYERS[p.layer];
+  // внешние слои раскрываются первыми, внутренние следом
+  var open = smooth((t - 0.25 - (5 - p.layer) * 0.22) / (BLOOM_TIME - 1.4));
+  var breath = Math.sin(t * 1.3 - p.layer * 0.5) * 0.025 * open;
+  var tilt = lerp(-0.34 + p.layer * 0.035, L.tilt + p.jit * 0.08, open) + breath;
+  var curl = lerp(-0.15, L.curl, open);
+  var len = L.len * lerp(0.82, 1, open);
+  var wid = L.wid * lerp(0.85, 1, open);
+  var r = L.r0, y = L.y, i, j, u, v;
+
+  for (i = 0; i <= NU; i++) {
+    u = i / NU;
+    profR[i] = r;
+    profY[i] = y;
+    var m = (i + 0.5) / NU;
+    // основание идёт вбок, середина поднимается, кончик отгибается наружу
+    var th = tilt + (1.45 - tilt) * Math.pow(1 - m, 2.6) + curl * Math.pow(m, 4) * 1.9;
+    r += Math.sin(th) * len / NU;
+    y += Math.cos(th) * len / NU;
+  }
+
+  var phi = p.phi + (1 - open) * p.layer * 0.35;
+  var k = 0;
+  for (i = 0; i <= NU; i++) {
+    u = i / NU;
+    // узкое основание, широкая середина, круглый край
+    var shape = u < 0.66
+      ? 0.16 + 0.84 * Math.pow(Math.sin(Math.PI / 2 * u / 0.66), 0.9)
+      : Math.sqrt(Math.max(0, 1 - Math.pow((u - 0.66) / 0.345, 2)));
+    var half = wid * shape;
+    var R = Math.max(profR[i], 0.16) / L.cup; // радиус изгиба поперёк
+    for (j = 0; j <= NV; j++) {
+      v = j / NV * 2 - 1;
+      var a = clamp(v * half / R, -1.7, 1.7);
+      var roll = 0.085 * open * u * u * u * v * v;
+      var wave = 0.018 * Math.sin(v * 5 + p.phi * 3) * u * u;
+      var rad = profR[i] - R * (1 - Math.cos(a)) * 0.82 + roll + wave;
+      var tan = R * Math.sin(a);
+      var ang = phi;
+      pts[k++] = rad * Math.cos(ang) - tan * Math.sin(ang);
+      // чуть приподнятый центр кончика и «сердцевидный» край
+      pts[k++] = profY[i] - 0.045 * Math.pow(u, 6) * Math.max(0, 1 - 5 * Math.abs(v)) - roll * 0.5;
+      pts[k++] = rad * Math.sin(ang) + tan * Math.cos(ang);
+    }
+  }
+
+  // поворот, проекция, освещение
+  var out = p.verts, row = NV + 1;
+  for (i = 0; i <= NU; i++) {
+    u = i / NU;
+    for (j = 0; j <= NV; j++) {
+      v = j / NV * 2 - 1;
+      var n = i * row + j, q = n * 3;
+      var x = pts[q], py = pts[q + 1], z = pts[q + 2];
+      var X = x * view.cos - z * view.sin;
+      var Z = x * view.sin + z * view.cos;
+      var sy = py * cp - Z * sp;
+      var depth = py * sp + Z * cp;
+      var persp = 4.2 / (4.2 - depth);
+
+      var a1 = ((i < NU ? n + row : n) * 3), a0 = ((i > 0 ? n - row : n) * 3);
+      var b1 = ((j < NV ? n + 1 : n) * 3), b0 = ((j > 0 ? n - 1 : n) * 3);
+      var ux = pts[a1] - pts[a0], uy = pts[a1 + 1] - pts[a0 + 1], uz = pts[a1 + 2] - pts[a0 + 2];
+      var vx = pts[b1] - pts[b0], vy = pts[b1 + 1] - pts[b0 + 1], vz = pts[b1 + 2] - pts[b0 + 2];
+      var nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
+      var nl = Math.sqrt(nx * nx + ny * ny + nz * nz) || 1;
+      var NX = (nx * view.cos - nz * view.sin) / nl;
+      var NZ = (nx * view.sin + nz * view.cos) / nl;
+      var diff = Math.abs(NX * -0.55 + (ny / nl) * 0.65 + NZ * 0.52);
+
+      // тёмное основание -> светлый край: так каждый лепесток читается отдельно
+      var side = smooth((Math.abs(v) - 0.66) / 0.32) * smooth(u * 2 - 0.45);
+      var rim = Math.max(smooth((u - 0.80) / 0.18), side);
+      var val = 0.07 + 0.52 * Math.pow(u, 1.9) + 0.13 * diff + 0.28 * rim
+                - 0.09 * Math.max(0, 1 - 5 * Math.abs(v)) * (1 - u) // центральная жилка
+                + (p.layer % 2 ? 0.05 : -0.04);
+
+      var o = n * 4;
+      out[o] = (cx + X * scale * view.size * persp) / cw;
+      out[o + 1] = (cy - sy * scale * view.size * persp) / ch;
+      out[o + 2] = depth;
+      out[o + 3] = val;
+    }
+  }
+}
+
+/* ---------- Растеризация треугольника в текстовую сетку ---------- */
+function triangle(V, a, b, c, id) {
+  var ax = V[a], ay = V[a + 1], bx = V[b], by = V[b + 1], qx = V[c], qy = V[c + 1];
+  var area = (bx - ax) * (qy - ay) - (by - ay) * (qx - ax);
+  if (Math.abs(area) < 1e-6) return;
+  var x0 = Math.max(0, Math.floor(Math.min(ax, bx, qx))), x1 = Math.min(cols - 1, Math.ceil(Math.max(ax, bx, qx)));
+  var y0 = Math.max(0, Math.floor(Math.min(ay, by, qy))), y1 = Math.min(rows - 1, Math.ceil(Math.max(ay, by, qy)));
+  for (var y = y0; y <= y1; y++) {
+    var py = y + 0.5;
+    for (var x = x0; x <= x1; x++) {
+      var px = x + 0.5;
+      var w0 = ((bx - px) * (qy - py) - (by - py) * (qx - px)) / area;
+      var w1 = ((qx - px) * (ay - py) - (qy - py) * (ax - px)) / area;
+      var w2 = 1 - w0 - w1;
+      if (w0 < -0.02 || w1 < -0.02 || w2 < -0.02) continue;
+      var d = w0 * V[a + 2] + w1 * V[b + 2] + w2 * V[c + 2];
+      var n = y * cols + x;
+      if (d > zbuf[n]) {
+        zbuf[n] = d;
+        idbuf[n] = id;
+        vbuf[n] = w0 * V[a + 3] + w1 * V[b + 3] + w2 * V[c + 3];
+      }
+    }
+  }
+}
+
+/* ---------- Сердечко ---------- */
+function heart(x, y, s) {
+  ctx.save();
+  ctx.translate(x, y);
+  var halo = ctx.createRadialGradient(0, 0, 0, 0, 0, s * 2.4);
+  halo.addColorStop(0, 'rgba(20,0,8,0.92)');
+  halo.addColorStop(0.55, 'rgba(20,0,8,0.7)');
+  halo.addColorStop(1, 'rgba(20,0,8,0)');
+  ctx.fillStyle = halo;
+  ctx.beginPath();
+  ctx.arc(0, 0, s * 2.4, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.beginPath();
+  ctx.moveTo(0, s * 0.95);
+  ctx.bezierCurveTo(-s * 0.35, s * 0.6, -s * 1.15, s * 0.15, -s * 1.15, -s * 0.35);
+  ctx.bezierCurveTo(-s * 1.15, -s * 1.05, -s * 0.25, -s * 1.15, 0, -s * 0.5);
+  ctx.bezierCurveTo(s * 0.25, -s * 1.15, s * 1.15, -s * 1.05, s * 1.15, -s * 0.35);
+  ctx.bezierCurveTo(s * 1.15, s * 0.15, s * 0.35, s * 0.6, 0, s * 0.95);
+  ctx.closePath();
+  ctx.fillStyle = '#ffb3d1';
+  ctx.fill();
+  ctx.lineWidth = Math.max(1, s * 0.16);
+  ctx.strokeStyle = '#ff3d8b';
+  ctx.stroke();
+  ctx.restore();
+}
+
+/* ---------- Кадр ---------- */
+var start = null, last = 0;
+
+function frame(now) {
+  requestAnimationFrame(frame);
+  if (now - last < 30) return;      // ~30 кадров/с: плавно и бережёт батарею
+  last = now;
+  if (start === null) start = now;
+  var t = (now - start) / 1000;
+
+  var yaw = t * SPIN;
+  view.cos = Math.cos(yaw);
+  view.sin = Math.sin(yaw);
+  view.size = lerp(0.12, 1, smooth(t / 2.2)) * (1 + 0.018 * Math.sin(t * 1.3));
+
+  zbuf.fill(-1e9);
+  idbuf.fill(-1);
+
+  var row = NV + 1;
+  for (var k = 0; k < petals.length; k++) {
+    buildPetal(petals[k], t);
+    var V = petals[k].verts;
+    for (var i = 0; i < NU; i++) {
+      for (var j = 0; j < NV; j++) {
+        var a = (i * row + j) * 4, b = a + 4, c = a + row * 4, d = c + 4;
+        triangle(V, a, b, c, k);
+        triangle(V, b, d, c, k);
+      }
+    }
+  }
+
+  ctx.fillStyle = '#000';
+  ctx.fillRect(0, 0, W, H);
+
+  for (var y = 0; y < rows; y++) {
+    for (var x = 0; x < cols; x++) {
+      var n = y * cols + x, id = idbuf[n];
+      if (id < 0) continue;
+      var z = zbuf[n], val = vbuf[n], shadow = 0, edge = false;
+      // граница лепестков: у ближнего светлый контур, на дальнем — тень
+      for (var s = 0; s < 8; s++) {
+        var far = s >= 4;
+        var step = far ? 2 : 1;
+        var nx = x + (s % 4 === 0 ? -step : s % 4 === 1 ? step : 0);
+        var ny = y + (s % 4 === 2 ? -step : s % 4 === 3 ? step : 0);
+        if (far && petals[id].layer < 2) continue; // у мелких центральных тень тоньше
+        if (nx < 0 || ny < 0 || nx >= cols || ny >= rows) continue;
+        var m = ny * cols + nx;
+        if (idbuf[m] === id) continue;
+        if (idbuf[m] >= 0 && zbuf[m] > z + 0.012) shadow = Math.max(shadow, far ? 0.4 : 0.72);
+        else if (!far && zbuf[m] < z - 0.03) edge = true;
+      }
+      if (edge && !shadow) val = Math.max(val + 0.24, 0.92);
+      val *= 1 - shadow;
+      // перелив цвета
+      val += 0.05 * Math.sin(x * cw / scale * 3.2 + y * ch / scale * 2.1 - t * 1.8);
+      var shade = clamp(Math.round(val * (SHADES - 1)), 2, SHADES - 1);
+      var g = (x + y * 3) % TEXT.length;
+      ctx.drawImage(atlas, g * cw, shade * ch, cw, ch, x * cw, y * ch, cw, ch);
+    }
+  }
+
+  // мягкое свечение: уменьшенная копия поверх, без ctx.filter
+  gctx.clearRect(0, 0, glow.width, glow.height);
+  gctx.drawImage(canvas, 0, 0, glow.width, glow.height);
+  ctx.globalCompositeOperation = 'lighter';
+  ctx.globalAlpha = 0.22;
+  ctx.drawImage(glow, 0, 0, W, H);
+  ctx.globalAlpha = 1;
+  ctx.globalCompositeOperation = 'source-over';
+
+  // сердечко на оси вращения, поэтому стоит ровно в центре цветка
+  var hy = 0.50, depth = hy * sp, persp = 4.2 / (4.2 - depth);
+  var appear = smooth((t - 1.2) / 2);
+  if (appear > 0) {
+    var beat = 1 + 0.07 * Math.pow(Math.max(0, Math.sin(t * 3.2)), 6);
+    heart(cx, cy - hy * cp * scale * view.size * persp, scale * 0.055 * appear * beat);
+  }
+}
+
+window.addEventListener('resize', resize);
+resize();
+requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
